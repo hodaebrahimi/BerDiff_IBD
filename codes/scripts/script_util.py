@@ -30,6 +30,7 @@ def model_and_diffusion_defaults():
         rescale_timesteps=True,
         use_checkpoint=False,
         use_scale_shift_norm=True,
+        use_spatial_variance=False,
     )
 
 
@@ -50,6 +51,7 @@ def create_model_and_diffusion(
     rescale_timesteps,
     use_checkpoint,
     use_scale_shift_norm,
+    use_spatial_variance=False,
 ):
     model = create_model(
         image_size,
@@ -71,6 +73,7 @@ def create_model_and_diffusion(
         mean_type=mean_type,
         rescale_timesteps=rescale_timesteps,
         timestep_respacing=timestep_respacing,
+        use_spatial_variance=use_spatial_variance,
     )
 
     return model, diffusion
@@ -134,6 +137,7 @@ def create_binomial_diffusion(
     mean_type="xstart",
     rescale_timesteps=False,
     timestep_respacing="",
+    use_spatial_variance=False,
 ):
     betas = bd.get_named_beta_schedule(noise_schedule, steps)
     if ltype == "rescale_kl":
@@ -163,6 +167,7 @@ def create_binomial_diffusion(
         model_mean_type=model_mean,
         loss_type=loss_type,
         rescale_timesteps=rescale_timesteps,
+        use_spatial_variance=use_spatial_variance,
     )
 
 

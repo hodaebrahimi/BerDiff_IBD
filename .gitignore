@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+cache/
+checkpoints/
+outputs/
+logs/
+*.egg-info/
+.eggs/

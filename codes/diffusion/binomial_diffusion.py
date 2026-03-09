@@ -97,6 +97,8 @@ class BinomialDiffusion:
     :param rescale_timesteps: if True, pass floating point timesteps into the
                               model so that they are always scaled like in the
                               original paper (0 to 1000).
+    :param use_spatial_variance: if True, use spatially non-uniform forward process
+                                 guided by a variance map.
     """
 
     def __init__(
@@ -106,10 +108,12 @@ class BinomialDiffusion:
         model_mean_type,
         loss_type,
         rescale_timesteps=False,
+        use_spatial_variance=False,
     ):
         self.model_mean_type = model_mean_type
         self.loss_type = loss_type
         self.rescale_timesteps = rescale_timesteps
+        self.use_spatial_variance = use_spatial_variance
 
         # Use float64 for accuracy.
         betas = np.array(betas, dtype=np.float64)
@@ -122,47 +126,127 @@ class BinomialDiffusion:
         self.alphas = 1.0 - betas
         self.alphas_cumprod = np.cumprod(self.alphas, axis=0)
     
-    def q_mean(self, x_start, t):
+    def _get_spatial_alphas_cumprod(self, var_map, t, shape):
+        """
+        Compute spatially-varying alphas_cumprod when use_spatial_variance=True.
+
+        For each pixel, the effective beta is: beta_pixel = beta_t * (0.5 + var_map)
+        where var_map is in [0, 1]. So alpha_pixel = 1 - beta_pixel.
+        The cumulative product is computed as: prod_{s=1}^{t} (1 - beta_s * (0.5 + var_map))
+
+        Since we need the cumulative product up to timestep t, and each pixel has a
+        different per-step beta, we compute this using:
+            alpha_cumprod_spatial = prod_{s=0}^{t} (1 - betas[s] * scale)
+        where scale = (0.5 + var_map).
+
+        For efficiency, we use: log(alpha_cumprod_spatial) = sum_{s=0}^{t} log(1 - betas[s] * scale)
+        We precompute cumulative sums of log(1 - betas[s] * scale) for all s.
+
+        :param var_map: [N, 1, H, W] tensor of normalized variance map values in [0, 1]
+        :param t: [N] tensor of timestep indices
+        :param shape: broadcast shape
+        :return: [N, 1, H, W] tensor of spatially-varying alphas_cumprod
+        """
+        # var_map: (N, 1, H, W), values in [0, 1]
+        # scale: (N, 1, H, W), values in [0.5, 1.5]
+        scale = 0.5 + var_map  # (N, 1, H, W)
+
+        # betas: (T,) numpy -> (1, T, 1, 1) tensor
+        betas_t = th.from_numpy(self.betas).float().to(var_map.device)  # (T,)
+        betas_t = betas_t[None, :, None, None]  # (1, T, 1, 1)
+
+        # spatial betas: (N, T, H, W) = betas_t * scale
+        # scale: (N, 1, H, W) -> broadcast with (1, T, 1, 1)
+        spatial_betas = betas_t * scale  # (N, T, H, W)
+        spatial_betas = th.clamp(spatial_betas, 0.0, 1.0)
+
+        # log(1 - spatial_betas): (N, T, H, W)
+        log_alphas = th.log(1.0 - spatial_betas + 1e-10)
+
+        # cumulative sum along T dimension: (N, T, H, W)
+        log_alphas_cumprod = th.cumsum(log_alphas, dim=1)
+
+        # Extract the value at timestep t for each batch element
+        # t: (N,) -> we need to gather along dim=1
+        N = t.shape[0]
+        t_idx = t.long()[:, None, None, None].expand(N, 1, log_alphas_cumprod.shape[2], log_alphas_cumprod.shape[3])
+        log_acp = th.gather(log_alphas_cumprod, 1, t_idx)  # (N, 1, H, W)
+
+        alphas_cumprod_spatial = th.exp(log_acp)  # (N, 1, H, W)
+        return alphas_cumprod_spatial
+
+    def _get_spatial_alphas(self, var_map, t, shape):
+        """
+        Compute spatially-varying alpha_t = 1 - beta_t * (0.5 + var_map).
+        """
+        scale = 0.5 + var_map  # (N, 1, H, W)
+        beta_t = _extract_into_tensor(self.betas, t, shape)  # (N, 1, H, W)
+        spatial_beta = th.clamp(beta_t * scale, 0.0, 1.0)
+        return 1.0 - spatial_beta
+
+    def q_mean(self, x_start, t, var_map=None):
         """
         Get the distribution q(x_t | x_0).
 
         :param x_start: the [N x C x ...] tensor of noiseless inputs.
         :param t: the number of diffusion steps (minus 1). Here, 0 means one step.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise.
         :return: Binomial distribution parameters, of x_start's shape.
         """
-        mean = _extract_into_tensor(self.alphas_cumprod, t, x_start.shape) * x_start 
-        + (1 - _extract_into_tensor(self.alphas_cumprod, t, x_start.shape)) / 2
+        if self.use_spatial_variance and var_map is not None:
+            alphas_cumprod = self._get_spatial_alphas_cumprod(var_map, t, x_start.shape)
+            mean = alphas_cumprod * x_start + (1 - alphas_cumprod) / 2
+        else:
+            mean = _extract_into_tensor(self.alphas_cumprod, t, x_start.shape) * x_start \
+                + (1 - _extract_into_tensor(self.alphas_cumprod, t, x_start.shape)) / 2
         
         return mean
     
-    def q_sample(self, x_start, t):
+    def q_sample(self, x_start, t, var_map=None):
         """
         Diffuse the data for a given number of diffusion steps.
         In other words, sample from q(x_t | x_0).
 
         :param x_start: the initial data batch.
         :param t: the number of diffusion steps (minus 1). Here, 0 means one step.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise.
         :return: A noisy version of x_start.
         """
 
-        mean = self.q_mean(x_start, t)
-        return Binomial(1, mean).sample()
+        mean = self.q_mean(x_start, t, var_map=var_map)
+        return Binomial(1, th.clamp(mean, 1e-6, 1-1e-6)).sample()
     
-    def q_posterior_mean(self, x_start, x_t, t):
+    def q_posterior_mean(self, x_start, x_t, t, var_map=None):
         """
         Get the distribution q(x_{t-1} | x_t, x_0)
         """
         assert x_start.shape == x_t.shape
 
-        theta_1 = (_extract_into_tensor(self.alphas, t, x_start.shape) * (1-x_t) + (1 - _extract_into_tensor(self.alphas, t, x_start.shape)) / 2) * (_extract_into_tensor(self.alphas_cumprod, t-1, x_start.shape) * (1-x_start) + (1 - _extract_into_tensor(self.alphas_cumprod, t-1, x_start.shape)) / 2)
-        theta_2 = (_extract_into_tensor(self.alphas, t, x_start.shape) * x_t + (1 - _extract_into_tensor(self.alphas, t, x_start.shape)) / 2) * (_extract_into_tensor(self.alphas_cumprod, t-1, x_start.shape) * x_start + (1 - _extract_into_tensor(self.alphas_cumprod, t-1, x_start.shape)) / 2)
+        if self.use_spatial_variance and var_map is not None:
+            alphas = self._get_spatial_alphas(var_map, t, x_start.shape)
+            # For t-1, we need alphas_cumprod at t-1
+            # Handle t=0 case by clamping
+            t_prev = th.clamp(t - 1, min=0)
+            alphas_cumprod_prev = self._get_spatial_alphas_cumprod(var_map, t_prev, x_start.shape)
+            # At t=0, alphas_cumprod_prev should be 1.0
+            alphas_cumprod_prev = th.where(
+                (t == 0)[:, None, None, None].expand_as(alphas_cumprod_prev),
+                th.ones_like(alphas_cumprod_prev),
+                alphas_cumprod_prev,
+            )
+        else:
+            alphas = _extract_into_tensor(self.alphas, t, x_start.shape)
+            alphas_cumprod_prev = _extract_into_tensor(self.alphas_cumprod, t-1, x_start.shape)
 
-        posterior_mean = theta_2 / (theta_1 + theta_2)
+        theta_1 = (alphas * (1-x_t) + (1 - alphas) / 2) * (alphas_cumprod_prev * (1-x_start) + (1 - alphas_cumprod_prev) / 2)
+        theta_2 = (alphas * x_t + (1 - alphas) / 2) * (alphas_cumprod_prev * x_start + (1 - alphas_cumprod_prev) / 2)
+
+        posterior_mean = theta_2 / (theta_1 + theta_2 + 1e-10)
 
         return posterior_mean
     
     def p_mean(
-        self, model, x, t, denoised_fn=None, model_kwargs=None
+        self, model, x, t, denoised_fn=None, model_kwargs=None, var_map=None
     ):
         """
         Apply the model to get p(x_{t-1} | x_t), as well as a prediction of
@@ -176,6 +260,7 @@ class BinomialDiffusion:
             x_start prediction before it is used to sample.
         :param model_kwargs: if not None, a dict of extra keyword arguments to
             pass to the model. This can be used for conditioning.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise.
         :return: a dict with the following keys:
                  - 'mean': the model mean output.
                  - 'pred_xstart': the prediction for x_0.
@@ -206,7 +291,7 @@ class BinomialDiffusion:
                     self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
                 )
             model_mean = self.q_posterior_mean(
-                x_start=pred_xstart, x_t=x, t=t
+                x_start=pred_xstart, x_t=x, t=t, var_map=var_map
             )
             model_mean = th.where((t == 0)[:,None, None, None], pred_xstart, model_mean)
         else:
@@ -237,7 +322,7 @@ class BinomialDiffusion:
         return t
     
     def p_sample(
-        self, model, x, t, denoised_fn=None, model_kwargs=None,
+        self, model, x, t, denoised_fn=None, model_kwargs=None, var_map=None,
     ):
         """
         Sample x_{t-1} from the model at the given timestep.
@@ -249,6 +334,7 @@ class BinomialDiffusion:
             x_start prediction before it is used to sample.
         :param model_kwargs: if not None, a dict of extra keyword arguments to
             pass to the model. This can be used for conditioning.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise.
         :return: a dict containing the following keys:
                  - 'sample': a random sample from the model.
                  - 'pred_xstart': a prediction of x_0.
@@ -259,9 +345,10 @@ class BinomialDiffusion:
             t,
             denoised_fn=denoised_fn,
             model_kwargs=model_kwargs,
+            var_map=var_map,
         )
 
-        sample = Binomial(1, out["mean"]).sample()
+        sample = Binomial(1, th.clamp(out["mean"], 1e-6, 1-1e-6)).sample()
         if t[0] != 0:
             return {"sample": sample, "pred_xstart": out["pred_xstart"]}
         else:
@@ -277,6 +364,7 @@ class BinomialDiffusion:
         model_kwargs=None,
         device=None,
         progress=False,
+        var_map=None,
     ):
         """
         Generate samples from the model.
@@ -292,6 +380,7 @@ class BinomialDiffusion:
         :param device: if specified, the device to create the samples on.
                        If not specified, use a model parameter's device.
         :param progress: if True, show a tqdm progress bar.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise.
         :return: a non-differentiable batch of samples.
         """
         final = None
@@ -303,6 +392,7 @@ class BinomialDiffusion:
             model_kwargs=model_kwargs,
             device=device,
             progress=progress,
+            var_map=var_map,
         ):
             final = sample
         return final["sample"]
@@ -316,6 +406,7 @@ class BinomialDiffusion:
         model_kwargs=None,
         device=None,
         progress=False,
+        var_map=None,
     ):
         """
         Generate samples from the model and yield intermediate samples from
@@ -349,6 +440,7 @@ class BinomialDiffusion:
                     t,
                     denoised_fn=denoised_fn,
                     model_kwargs=model_kwargs,
+                    var_map=var_map,
                 )
                 yield out
                 img = out["sample"]
@@ -360,6 +452,7 @@ class BinomialDiffusion:
         t,
         denoised_fn=None,
         model_kwargs=None,
+        var_map=None,
     ):
         """
         Sample x_{t-1} from the model using DDIM.
@@ -372,14 +465,19 @@ class BinomialDiffusion:
             t,
             denoised_fn=denoised_fn,
             model_kwargs=model_kwargs,
+            var_map=var_map,
         )
         if t[0] != 0:
-            alpha_bar_t_1 = _extract_into_tensor(self.alphas_cumprod, t-1, x.shape)
-            alpha_bar_t = _extract_into_tensor(self.alphas_cumprod, t, x.shape)
-            sigma = (1 - alpha_bar_t_1) / (1 - alpha_bar_t)
+            if self.use_spatial_variance and var_map is not None:
+                alpha_bar_t_1 = self._get_spatial_alphas_cumprod(var_map, th.clamp(t-1, min=0), x.shape)
+                alpha_bar_t = self._get_spatial_alphas_cumprod(var_map, t, x.shape)
+            else:
+                alpha_bar_t_1 = _extract_into_tensor(self.alphas_cumprod, t-1, x.shape)
+                alpha_bar_t = _extract_into_tensor(self.alphas_cumprod, t, x.shape)
+            sigma = (1 - alpha_bar_t_1) / (1 - alpha_bar_t + 1e-10)
             mean = sigma * x + (alpha_bar_t_1 - sigma * alpha_bar_t) * out["pred_xstart"]
             # sample = Binomial(1, th.clip(mean, min=0, max=1)).sample()
-            sample = Binomial(1, mean).sample()
+            sample = Binomial(1, th.clamp(mean, 1e-6, 1-1e-6)).sample()
             return {"sample": sample, "pred_xstart": out["pred_xstart"]}
         else:
             return {"sample": out["mean"], "pred_xstart": out["pred_xstart"]}
@@ -393,6 +491,7 @@ class BinomialDiffusion:
         model_kwargs=None,
         device=None,
         progress=False,
+        var_map=None,
     ):
         """
         Generate samples from the model using DDIM.
@@ -408,6 +507,7 @@ class BinomialDiffusion:
             model_kwargs=model_kwargs,
             device=device,
             progress=progress,
+            var_map=var_map,
         ):
             final = sample
         return final["sample"]
@@ -421,6 +521,7 @@ class BinomialDiffusion:
         model_kwargs=None,
         device=None,
         progress=False,
+        var_map=None,
     ):
         """
         Use DDIM to sample from the model and yield intermediate samples from
@@ -452,12 +553,13 @@ class BinomialDiffusion:
                     t,
                     denoised_fn=denoised_fn,
                     model_kwargs=model_kwargs,
+                    var_map=var_map,
                 )
                 yield out
                 img = out["sample"]
 
     def _vb_terms_bpd(
-        self, model, x_start, x_t, t, model_kwargs=None
+        self, model, x_start, x_t, t, model_kwargs=None, var_map=None
     ):
         """
         Get a term for the variational lower-bound.
@@ -469,9 +571,9 @@ class BinomialDiffusion:
                  - 'output': a shape [N] tensor of NLLs or KLs.
                  - 'pred_xstart': the x_0 predictions.
         """
-        true_mean = self.q_posterior_mean(x_start=x_start, x_t=x_t, t=t)
+        true_mean = self.q_posterior_mean(x_start=x_start, x_t=x_t, t=t, var_map=var_map)
         out = self.p_mean(
-            model, x_t, t, model_kwargs=model_kwargs
+            model, x_t, t, model_kwargs=model_kwargs, var_map=var_map
         )
         kl = binomial_kl(true_mean, out["mean"])
 
@@ -504,7 +606,7 @@ class BinomialDiffusion:
         )
         return mean_flat(kl_prior) / np.log(2.0)
     
-    def training_losses(self, model, x_start, t, model_kwargs=None):
+    def training_losses(self, model, x_start, t, model_kwargs=None, var_map=None):
         """
         Compute training losses for a single timestep.
 
@@ -513,12 +615,14 @@ class BinomialDiffusion:
         :param t: a batch of timestep indices.
         :param model_kwargs: if not None, a dict of extra keyword arguments to
             pass to the model. This can be used for conditioning.
+        :param var_map: if not None, [N x 1 x H x W] variance map for spatial noise
+                        and uncertainty-weighted loss.
         :return: a dict with the key "loss" containing a tensor of shape [N].
                  Some mean or variance settings may also have other keys.
         """
         if model_kwargs is None:
             model_kwargs = {}
-        x_t = self.q_sample(x_start, t)
+        x_t = self.q_sample(x_start, t, var_map=var_map)
 
         terms = {}
 
@@ -529,31 +633,40 @@ class BinomialDiffusion:
                 x_t=x_t,
                 t=t,
                 model_kwargs=model_kwargs,
+                var_map=var_map,
             )["output"]
             if self.loss_type == LossType.RESCALED_KL:
                 terms["loss"] *= self.num_timesteps
             if self.loss_type == LossType.MIX:
                 target = {
                     ModelMeanType.PREVIOUS_X: self.q_posterior_mean(
-                        x_start=x_start, x_t=x_t, t=t
+                        x_start=x_start, x_t=x_t, t=t, var_map=var_map
                     ),
                     ModelMeanType.START_X: x_start,
                     ModelMeanType.EPSILON: self._predict_xstart_from_eps(x_t=x_t, t=t, eps=x_start),
                 }[self.model_mean_type]
                 model_output = model(x_t, self._scale_timesteps(t), **model_kwargs)
-                terms["bce"] = mean_flat(-binomial_log_likelihood(target, means=model_output)) / np.log(2.0)
+                # Uncertainty-weighted pixel loss
+                pixel_nll = -binomial_log_likelihood(target, means=model_output)
+                if var_map is not None:
+                    pixel_nll = pixel_nll * (1 + var_map)
+                terms["bce"] = mean_flat(pixel_nll) / np.log(2.0)
                 terms["vb"] = terms["loss"]
                 terms["loss"] = terms["vb"] + terms["bce"]
         elif self.loss_type == LossType.BCE:
             target = {
                 ModelMeanType.PREVIOUS_X: self.q_posterior_mean(
-                    x_start=x_start, x_t=x_t, t=t
+                    x_start=x_start, x_t=x_t, t=t, var_map=var_map
                 ),
                 ModelMeanType.START_X: x_start,
                 ModelMeanType.EPSILON: self._predict_xstart_from_eps(x_t=x_t, t=t, eps=x_start),
             }[self.model_mean_type]
             model_output = model(x_t, self._scale_timesteps(t), **model_kwargs)
-            terms["loss"] = mean_flat(-binomial_log_likelihood(target, means=model_output)) / np.log(2.0)
+            # Uncertainty-weighted pixel loss
+            pixel_nll = -binomial_log_likelihood(target, means=model_output)
+            if var_map is not None:
+                pixel_nll = pixel_nll * (1 + var_map)
+            terms["loss"] = mean_flat(pixel_nll) / np.log(2.0)
         else:
             raise NotImplementedError(self.loss_type)
 
